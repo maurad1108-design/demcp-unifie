@@ -38,6 +38,29 @@ MODULES = [
     ("portfolio", portfolio.mcp),
 ]
 
+# Protection anti DNS-rebinding du SDK (421 sur Host public) : on AJOUTE les hotes
+# autorises au lieu de desactiver la protection. Le vrai controle d'acces reste le
+# jeton AUTH_TOKEN. Les hotes locaux (localhost, 127.0.0.1, [::1]) sont toujours
+# conserves : le module portfolio appelle les autres modules en interne sur
+# http://127.0.0.1:$PORT/mcp/... et RSSHub est joint pareillement en local.
+_ALLOWED_HOSTS_RAW = os.environ.get(
+    "ALLOWED_HOSTS", "demcp-unifie.onrender.com,localhost,127.0.0.1,[::1]")
+_EXTRA_HOSTS = [h.strip() for h in _ALLOWED_HOSTS_RAW.split(",") if h.strip()]
+for _local in ("localhost", "127.0.0.1", "[::1]"):
+    if _local not in _EXTRA_HOSTS:
+        _EXTRA_HOSTS.append(_local)
+
+for _name, _m in MODULES:
+    _ts = _m.settings.transport_security
+    for _h in _EXTRA_HOSTS:
+        for _form in (_h, f"{_h}:*"):
+            if _form not in _ts.allowed_hosts:
+                _ts.allowed_hosts.append(_form)
+    for _h in _EXTRA_HOSTS:
+        for _o in (f"http://{_h}", f"https://{_h}"):
+            if _o not in _ts.allowed_origins and f"{_o}:*" not in _ts.allowed_origins:
+                _ts.allowed_origins.append(f"{_o}:*")
+
 AUTH_TOKEN = os.environ.get("AUTH_TOKEN", "")
 RSSHUB_URL = os.environ.get("RSSHUB_URL", "http://127.0.0.1:1201")
 PORT = int(os.environ.get("PORT", "8080"))
