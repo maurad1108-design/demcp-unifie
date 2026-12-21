@@ -124,6 +124,35 @@ async def main() -> int:
                 except Exception as e:
                     failures.append(f"/mcp/{m} jeton via {via}: {type(e).__name__}: {str(e)[:100]}")
 
+        # Passe Host public : reproduit le deploiement Render (incident 421).
+        # Un vrai handshake MCP avec Host: demcp-unifie.onrender.com sur 127.0.0.1
+        # doit reussir (200), et un Host non autorise doit recevoir 421.
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+        try:
+            async with streamablehttp_client(
+                    f"{BASE}/mcp/prix?token={TOKEN}",
+                    headers={"Authorization": f"Bearer {TOKEN}",
+                             "Host": "demcp-unifie.onrender.com"}) as (r, w, _):
+                async with ClientSession(r, w) as session:
+                    await asyncio.wait_for(session.initialize(), timeout=30)
+                    tools = await session.list_tools()
+                    print(f"[OK] handshake MCP avec Host public demcp-unifie.onrender.com: {len(tools.tools)} outils (pas de 421)")
+        except Exception as e:
+            failures.append(f"Host public -> {type(e).__name__}: {str(e)[:120]}")
+        async with httpx.AsyncClient(timeout=10) as c:
+            r = await c.post(f"{BASE}/mcp/prix?token={TOKEN}",
+                             headers={"Host": "evil.example.com",
+                                      "Content-Type": "application/json",
+                                      "Accept": "application/json, text/event-stream"},
+                             json={"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                   "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                                              "clientInfo": {"name": "t", "version": "0"}}})
+            if r.status_code == 421:
+                print("[OK] Host non autorise (evil.example.com) -> 421 (protection conservee)")
+            else:
+                failures.append(f"Host non autorise -> {r.status_code} (attendu 421)")
+
         rss1 = rss_mb(proc.pid)
         print(f"[INFO] RAM après appels: {rss1:.1f} Mo (delta {rss1 - rss0:+.1f} Mo, limite Render free 512 Mo)")
     finally:
