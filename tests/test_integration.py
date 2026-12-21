@@ -33,7 +33,7 @@ TOOL_CALLS = {
     "news": ("get_headlines", {"limit": 3}),
     "x": ("get_watchlist", {}),
     "etherscan": ("health", {}),
-    "portfolio": ("health", {}),
+    "portfolio": ("get_portfolio_overview", {}),
 }
 
 

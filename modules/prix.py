@@ -587,6 +587,69 @@ def get_daily_klines_csv(symbol: str, days: int = 4000) -> dict:
 
 UNIVERSE = ["BTC", "ETH", "BNB", "SOL", "XRP", "DOGE", "ADA", "AVAX", "LINK", "DOT", "LTC", "BCH", "TRX", "ATOM", "NEAR", "UNI", "AAVE", "ETC", "FIL", "ARB", "OP", "SUI", "SEI", "TIA", "INJ", "JASMY", "ANKR", "FET", "GRT", "RSR", "RENDER", "HYPE", "ENA", "ONDO", "JUP", "PYTH", "AKT", "XLM", "HBAR"]
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+# Scan movers/spikes : les symboles sont scannes en parallele (8 workers) pour
+# reduire le temps a froid (cache vide apres reveil Render) sous le delai SSE.
+def _scan_movers_one(sym, hours, min_chg_pct, min_vol_ratio):
+    c = _fetch(sym, max(hours, 48))
+    closes = [x["c"] for x in c]
+    if len(closes) < 25:
+        return None
+    chg = round((closes[-1] / closes[-25] - 1) * 100, 2)
+    cd, _dsrc = _fetch_daily_src(sym, 31)
+    vols_d = [x["v"] for x in cd]
+    prev = vols_d[:-1][-30:]
+    avg_vol = sum(prev) / len(prev) if prev else None
+    vol_ratio = round(vols_d[-1] / avg_vol, 2) if avg_vol else None
+    rsi = _rsi(closes)
+    if chg >= min_chg_pct and vol_ratio and vol_ratio >= min_vol_ratio:
+        return {"symbol": sym, "chg_24h_pct": chg, "vol_ratio": vol_ratio,
+                "rsi14_h": rsi, "price": closes[-1], "at": c[-1]["iso"]}
+    return None
+
+def _scan_spikes_one(sym, hours, min_vol_ratio):
+    c = _fetch(sym, max(hours, 48))
+    closes = [x["c"] for x in c]
+    cd, _dsrc = _fetch_daily_src(sym, 31)
+    vols_d = [x["v"] for x in cd]
+    prev = vols_d[:-1][-30:]
+    avg_vol = sum(prev) / len(prev) if prev else 0
+    vol_ratio = round(vols_d[-1] / avg_vol, 2) if avg_vol else None
+    chg = round((closes[-1] / closes[-25] - 1) * 100, 2) if len(closes) >= 25 else None
+    if vol_ratio and vol_ratio >= min_vol_ratio:
+        return {"symbol": sym, "vol_ratio": vol_ratio, "chg_24h_pct": chg,
+                "price": closes[-1] if closes else None, "rsi14_h": _rsi(closes),
+                "at": c[-1]["iso"] if c else None}
+    return None
+
+def _run_scan(syms, worker, deadline_s, *wargs):
+    """Lance le scan en parallele, respecte la deadline : renvoie
+    (found, skipped, scanned, incomplete)."""
+    found = []
+    skipped = []
+    _start_deadline(deadline_s)
+    incomplete = False
+    scanned = 0
+    ex = ThreadPoolExecutor(max_workers=8)
+    try:
+        futs = {ex.submit(worker, sym, *wargs): sym for sym in syms}
+        for fut in as_completed(futs):
+            if _deadline_left() <= 0:
+                incomplete = True
+                break
+            scanned += 1
+            sym = futs[fut]
+            try:
+                r = fut.result()
+                if r:
+                    found.append(r)
+            except Exception as e:
+                skipped.append(f"{sym}: {str(e)[:60]}")
+    finally:
+        ex.shutdown(wait=False)
+    return found, skipped, scanned, incomplete
+
 @mcp.tool()
 def get_signals(timeframe: str = "1h", deadline_s: float = 45) -> dict:
     """Scan du wallet d'essai : signaux d'entree de la regle active sur l'univers de 39 tokens fiables.
@@ -689,34 +752,70 @@ def get_position_status(symbol: str, rule: str = "bear", entry_price: float = 0.
             "regime_flip_btc": flip,
             "exit_now": bool(stop or exit_rsi or cap or flip)}
 
+def _binance_hourly_paginated(pair, hours):
+    """Bougies 1h Binance spot paginees (endTime) jusqu'a `hours` bougies. Liste compacte."""
+    out = []
+    end = None
+    while len(out) < hours:
+        url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval=1h&limit=1000"
+        if end:
+            url += f"&endTime={end}"
+        data = _get(url)
+        if not data:
+            break
+        page = [{"iso": time.strftime("%Y-%m-%dT%H", time.gmtime(c[0] / 1000)),
+                 "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
+                 "c": float(c[4]), "v": round(float(c[7]))} for c in data]
+        out = page + out
+        end = data[0][0] - 3600000
+        if len(data) < 1000:
+            break
+    return out[-hours:]
+
+def _fetch_hourly_deep_src(symbol, hours, quote="USDT"):
+    """Historique horaire profond avec cascade binance_spot -> coinbase -> coingecko,
+    cache long (CACHE_TTL_LONG). Renvoie (candles, source).
+    Limite documentée : CoinGecko market_chart couvre ~90 jours max, donc au-delà
+    de ~2160 h le repli coingecko renvoie un historique partiel."""
+    s = symbol.upper()
+    q = quote.upper()
+    pair = s if s.endswith(q) and len(s) > len(q) else s + q
+    key = f"H:{pair}-{hours}"
+    now = time.time()
+    if key in CACHE and now - CACHE[key][0] < CACHE_TTL_LONG:
+        return CACHE[key][1]
+    out = None
+    src = None
+    if s not in FORCE_CG:
+        try:
+            out = _binance_hourly_paginated(pair, hours)
+            src = "binance_spot"
+        except Exception:
+            out = None
+    if not out:
+        try:
+            out = _fetch_coinbase_hourly(s, hours, quote)
+            src = "coinbase"
+        except Exception:
+            out = None
+    if not out:
+        out = _fetch_coingecko(s, hours)
+        src = "coingecko"
+    CACHE[key] = (now, (out, src))
+    return out, src
+
 @mcp.tool()
 def get_hourly_history(symbol: str, hours: int = 3000, quote: str = "USDT") -> dict:
-    """Historique horaire Binance avec pagination, jusqu'a 3000 heures (backtests,
-    transposition horaire des regles). Pas de repli CoinGecko.
+    """Historique horaire avec pagination, jusqu'a 3000 heures (backtests,
+    transposition horaire des regles). Cascade binance_spot -> coinbase -> coingecko
+    (champ source ; CoinGecko limité à ~90 jours, partiel au-delà de ~2160 h).
     quote = devise de cotation (USDT par defaut, USDC possible)."""
     h = max(2, min(3000, int(hours)))
     sym = symbol.upper()
     q = quote.upper()
-    pair = sym if sym.endswith(q) and len(sym) > len(q) else sym + q
     try:
-        out = []
-        end = None
-        while len(out) < h:
-            url = f"https://api.binance.com/api/v3/klines?symbol={pair}&interval=1h&limit=1000"
-            if end:
-                url += f"&endTime={end}"
-            data = _get(url)
-            if not data:
-                break
-            page = [{"iso": time.strftime("%Y-%m-%dT%H", time.gmtime(c[0] / 1000)),
-                     "o": float(c[1]), "h": float(c[2]), "l": float(c[3]),
-                     "c": float(c[4]), "v": round(float(c[7]))} for c in data]
-            out = page + out
-            end = data[0][0] - 3600000
-            if len(data) < 1000:
-                break
-        out = out[-h:]
-        return {"symbol": sym, "quote": q, "hours": len(out), "candles": out}
+        out, src = _fetch_hourly_deep_src(sym, h, q)
+        return {"symbol": sym, "quote": q, "source": src, "hours": len(out), "candles": out}
     except Exception as e:
         return {"error": f"{symbol}: {str(e)[:150]}"}
 
@@ -768,37 +867,8 @@ def get_market_movers(min_chg_pct: float = 5.0, min_vol_ratio: float = 2.0,
     recommande : portefeuille perso ~13 tokens pour eviter le timeout Render free tier).
     Les tokens en erreur (429, paire inexistante) sont ignores silencieusement."""
     syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
-    movers = []
-    skipped = []
-    _start_deadline(deadline_s)
-    incomplete = False
-    scanned = 0
-    for sym in syms:
-        if _deadline_left() <= 0:
-            incomplete = True
-            break
-        scanned += 1
-        try:
-            c = _fetch(sym, max(hours, 48))
-            closes = [x["c"] for x in c]
-            if len(closes) < 25:
-                continue
-            chg = round((closes[-1] / closes[-25] - 1) * 100, 2)
-            cd, _dsrc = _fetch_daily_src(sym, 31)
-            vols_d = [x["v"] for x in cd]
-            prev = vols_d[:-1][-30:]
-            avg_vol = sum(prev) / len(prev) if prev else None
-            vol_ratio = round(vols_d[-1] / avg_vol, 2) if avg_vol else None
-            rsi = _rsi(closes)
-            if chg >= min_chg_pct and vol_ratio and vol_ratio >= min_vol_ratio:
-                movers.append({
-                    "symbol": sym, "chg_24h_pct": chg,
-                    "vol_ratio": vol_ratio, "rsi14_h": rsi,
-                    "price": closes[-1], "at": c[-1]["iso"]
-                })
-        except Exception as e:
-            skipped.append(f"{sym}: {str(e)[:60]}")
-        time.sleep(0.2)
+    movers, skipped, scanned, incomplete = _run_scan(
+        syms, _scan_movers_one, deadline_s, hours, min_chg_pct, min_vol_ratio)
     movers.sort(key=lambda x: x["chg_24h_pct"], reverse=True)
     return {"movers": movers, "count": len(movers),
             "criteria": {"min_chg_pct": min_chg_pct, "min_vol_ratio": min_vol_ratio},
@@ -813,33 +883,8 @@ def get_volume_spikes(min_vol_ratio: float = 3.0, universe: str = "", hours: int
     max_tokens limite le scan (6 par defaut, plafond validé 5-6 tokens par appel pour tenir dans le budget Render free tier), recommande portefeuille ~13 tokens).
     Les tokens en erreur (429, paire inexistante) sont ignores silencieusement."""
     syms = [s.strip().upper() for s in (universe or ",".join(UNIVERSE)).split(",") if s.strip()][:max_tokens]
-    spikes = []
-    skipped = []
-    _start_deadline(deadline_s)
-    incomplete = False
-    scanned = 0
-    for sym in syms:
-        if _deadline_left() <= 0:
-            incomplete = True
-            break
-        scanned += 1
-        try:
-            c = _fetch(sym, max(hours, 48))
-            closes = [x["c"] for x in c]
-            cd, _dsrc = _fetch_daily_src(sym, 31)
-            vols_d = [x["v"] for x in cd]
-            prev = vols_d[:-1][-30:]
-            avg_vol = sum(prev) / len(prev) if prev else 0
-            vol_ratio = round(vols_d[-1] / avg_vol, 2) if avg_vol else None
-            chg = round((closes[-1] / closes[-25] - 1) * 100, 2) if len(closes) >= 25 else None
-            if vol_ratio and vol_ratio >= min_vol_ratio:
-                spikes.append({
-                    "symbol": sym, "vol_ratio": vol_ratio, "chg_24h_pct": chg,
-                    "price": closes[-1], "rsi14_h": _rsi(closes), "at": c[-1]["iso"]
-                })
-        except Exception as e:
-            skipped.append(f"{sym}: {str(e)[:60]}")
-        time.sleep(0.2)
+    spikes, skipped, scanned, incomplete = _run_scan(
+        syms, _scan_spikes_one, deadline_s, hours, min_vol_ratio)
     spikes.sort(key=lambda x: x["vol_ratio"], reverse=True)
     return {"spikes": spikes, "count": len(spikes),
             "criteria": {"min_vol_ratio": min_vol_ratio},
@@ -877,12 +922,72 @@ def _klines_to_compact(data: list, interval: str) -> list[dict]:
     } for c in data]
 
 
+def _binance_range_raw(pair, start_ms, end_ms, interval):
+    """Bougies brutes Binance (format 12 colonnes) sur [start_ms, end_ms], paginé."""
+    limit = 1000
+    out: list = []
+    cursor = start_ms
+    while cursor < end_ms and len(out) < KLINES_MAX_PER_RESP + limit:
+        url = (f"https://api.binance.com/api/v3/klines?symbol={pair}"
+               f"&interval={interval}&limit={limit}&startTime={cursor}&endTime={end_ms}")
+        data = _get(url)
+        if not isinstance(data, list) or not data:
+            break
+        out.extend(data)
+        if len(data) < limit:
+            break
+        cursor = data[-1][0] + (3600000 if interval == "1h" else 86400000)
+    return out
+
+
+def _coinbase_range_raw(symbol, start_ms, end_ms, interval):
+    """Repli Coinbase sur plage de dates. granularity 3600 (1h) ou 86400 (1d),
+    max 300 bougies/appel, pagination. Renvoie des bougies au format brut Binance
+    [ts_ms, o, h, l, c, 0, 0, v], triées par ts croissant."""
+    product = f"{symbol.upper()}-USD"
+    gran = 3600 if interval == "1h" else 86400
+    step = gran * 1000
+    rows = {}
+    cursor_end = end_ms
+    while cursor_end > start_ms and len(rows) < KLINES_MAX_PER_RESP + 300:
+        st = max(start_ms, cursor_end - 300 * step)
+        url = (f"https://api.exchange.coinbase.com/products/{product}/candles"
+               f"?granularity={gran}&start={st // 1000}&end={cursor_end // 1000}")
+        data = _get(url)
+        if not isinstance(data, list) or not data:
+            break
+        for c in data:
+            ts = int(c[0]) * 1000
+            if start_ms <= ts <= end_ms:
+                rows[ts] = [ts, float(c[3]), float(c[2]), float(c[1]), float(c[4]), 0, 0, float(c[5])]
+        if len(data) < 300:
+            break
+        cursor_end = min(int(c[0]) for c in data) * 1000 - step
+        time.sleep(0.3)
+    return [rows[t] for t in sorted(rows)]
+
+
+def _fetch_range_src(symbol, pair, start_ms, end_ms, interval):
+    """Cascade de plage : binance_spot -> coinbase. Renvoie (raw_candles, source)."""
+    try:
+        out = _binance_range_raw(pair, start_ms, end_ms, interval)
+        if out:
+            return out, "binance_spot"
+    except Exception:
+        pass
+    out = _coinbase_range_raw(symbol, start_ms, end_ms, interval)
+    if out:
+        return out, "coinbase"
+    raise RuntimeError(f"paire {pair} indisponible sur Binance spot et Coinbase ({interval})")
+
+
 @mcp.tool()
 def get_klines_range(symbol: str, start: str, end: str = "", interval: str = "1h") -> dict:
-    """Bougies Binance sur une plage de dates. symbol ex. BTC (paire {symbol}USDT).
+    """Bougies sur une plage de dates. symbol ex. BTC (paire {symbol}USDT).
     start/end en ISO (YYYY-MM-DD ou YYYY-MM-DDTHH:MM). interval: '1h' ou '1d'.
     Paginé côté serveur: max ~1500 bougies par réponse, champ next_start pour chaîner.
-    Erreurs explicites, pas de repli sur une autre source."""
+    Cascade binance_spot -> coinbase (champ source). CoinGecko non utilisable ici :
+    market_chart ne couvre pas une plage de dates arbitraire (échec attendu documente)."""
     if interval not in ("1h", "1d"):
         return {"error": f"interval invalide: {interval!r} (attendu: '1h' ou '1d')"}
     try:
@@ -893,27 +998,15 @@ def get_klines_range(symbol: str, start: str, end: str = "", interval: str = "1h
     if end_ms <= start_ms:
         return {"error": "end doit être postérieur à start"}
     pair = symbol.upper() + "USDT"
-    limit = 1000  # max Binance par requête
-    out: list = []
-    cursor = start_ms
-    while cursor < end_ms and len(out) < KLINES_MAX_PER_RESP + limit:
-        url = (f"https://api.binance.com/api/v3/klines?symbol={pair}"
-               f"&interval={interval}&limit={limit}&startTime={cursor}&endTime={end_ms}")
-        try:
-            data = _get(url)
-        except Exception as e:
-            return {"error": f"Binance {pair} {interval}: {str(e)[:150]}"}
-        if not isinstance(data, list) or not data:
-            break
-        out.extend(data)
-        if len(data) < limit:
-            break
-        cursor = data[-1][0] + (3600000 if interval == "1h" else 86400000)
+    try:
+        out, src = _fetch_range_src(symbol, pair, start_ms, end_ms, interval)
+    except Exception as e:
+        return {"error": f"{symbol} {interval} [{start}..{end or 'now'}]: aucune source ({str(e)[:120]})"}
     out = out[:KLINES_MAX_PER_RESP + 1]  # +1 pour détecter s'il reste des données
     has_more = len(out) > KLINES_MAX_PER_RESP
     candles = _klines_to_compact(out[:KLINES_MAX_PER_RESP], interval)
     result = {
-        "symbol": symbol.upper(), "pair": pair, "interval": interval,
+        "symbol": symbol.upper(), "pair": pair, "source": src, "interval": interval,
         "count": len(candles), "candles": candles,
         "start": start, "end": end or "now",
     }

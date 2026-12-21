@@ -54,8 +54,20 @@ def portfolio() -> dict[str, dict[str, float]]:
     return dict(DEFAULT_PORTFOLIO)
 
 
+def _parse_rpc_payload(r) -> dict:
+    """Accepte une reponse JSON ou un flux SSE (lignes 'data: {...}')."""
+    ct = r.headers.get("content-type", "")
+    if "text/event-stream" in ct:
+        for line in r.text.splitlines():
+            if line.startswith("data:"):
+                return json.loads(line[5:].strip())
+        raise ValueError("flux SSE sans ligne data")
+    return r.json()
+
+
 async def _call_mcp(url: str, tool: str, args: dict[str, Any]) -> Any:
-    """Appelle un autre serveur MCP via JSON-RPC tools/call."""
+    """Appelle un autre serveur MCP (streamable HTTP stateful) :
+    initialize -> notifications/initialized -> tools/call avec Mcp-Session-Id."""
     if not url:
         return {"error": "URL MCP non configuree"}
     key = f"{url}:{tool}:{json.dumps(args, sort_keys=True)}"
@@ -64,11 +76,28 @@ async def _call_mcp(url: str, tool: str, args: dict[str, Any]) -> Any:
         return CACHE[key][1]
     try:
         async with httpx.AsyncClient(timeout=60) as c:
-            r = await c.post(url, json={
+            headers = {"Accept": "application/json, text/event-stream",
+                       "Content-Type": "application/json"}
+            r = await c.post(url, headers=headers, json={
+                "jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                           "clientInfo": {"name": "demcp-unifie", "version": "1.0.0"}}
+            })
+            sid = r.headers.get("mcp-session-id")
+            if sid:
+                headers["Mcp-Session-Id"] = sid
+                await c.post(url, headers=headers, json={
+                    "jsonrpc": "2.0", "method": "notifications/initialized"})
+            r = await c.post(url, headers=headers, json={
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
                 "params": {"name": tool, "arguments": args}
             })
-            data = r.json()
+            data = _parse_rpc_payload(r)
+            if sid:
+                try:
+                    await c.delete(url, headers={"Mcp-Session-Id": sid})
+                except Exception:
+                    pass
             result = data.get("result", {})
             text = result.get("content", [{}])[0].get("text", "{}")
             parsed = json.loads(text)
