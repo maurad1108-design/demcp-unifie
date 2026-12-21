@@ -1,0 +1,10 @@
+[project]
+name = "demcp-unifie"
+version = "1.0.0"
+description = "Service MCP unifie : 7 modules demcp sur un seul process, sous-chemins /mcp/*, RSSHub interne unique, auth par jeton"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp[cli]>=1.6.0,<2",
+    "httpx>=0.28.1",
+    "uvicorn>=0.30",
+]
